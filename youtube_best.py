@@ -89,7 +89,7 @@ def score_result(result: Dict, artist: str) -> int:
 
     # Negative signals
     if any(x in title for x in ["cover", "karaoke", "live", "concert", "full album", "playlist"]):
-        score -= 40
+        score -= 100
     if "lyrics" in title and "official" not in title:
         score -= 15
 

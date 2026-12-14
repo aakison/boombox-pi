@@ -173,7 +173,7 @@ class OledDisplay:
 
         _, top, _, bottom = font.getbbox("Ay")
         line_height = bottom - top - 1  # Tighten slightly so 2 lines fit the 32px panel without clipping descenders
-        y = 0
+        y = 2
         for line in lines:
             draw.text((0, y), line, fill=255, font=font)
             y += line_height

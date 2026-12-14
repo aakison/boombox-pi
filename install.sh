@@ -13,6 +13,7 @@ sudo apt-get install -y \
   mpc \
   git \
   nano \
+  python3-mutagen \
   python3-rpi.gpio \
   python3-numpy \
   python3-smbus \
