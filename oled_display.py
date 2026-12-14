@@ -267,7 +267,7 @@ async def main():
                 artist_display.clear()
                 title_display.clear()
             else:
-                artist_display.draw_text(artist, 2)
+                artist_display.draw_text(artist, 4)
                 title_display.draw_text(title, 0)
             await asyncio.sleep(POLL_INTERVAL_S)
     except (KeyboardInterrupt, asyncio.CancelledError):
