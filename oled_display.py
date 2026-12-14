@@ -159,7 +159,7 @@ class OledDisplay:
         """Turn off every pixel"""
         self.fill(False)
 
-    def draw_text(self, text, font_path=FONT_PATH):
+    def draw_text(self, text, offset, font_path=FONT_PATH):
         """Render text to the full frame, preferring FONT_SIZE_LARGE if it fits on one line unwrapped"""
         image = Image.new("L", (WIDTH, HEIGHT), 0)
         draw = ImageDraw.Draw(image)
@@ -173,7 +173,7 @@ class OledDisplay:
 
         _, top, _, bottom = font.getbbox("Ay")
         line_height = bottom - top - 1  # Tighten slightly so 2 lines fit the 32px panel without clipping descenders
-        y = 2
+        y = offset
         for line in lines:
             draw.text((0, y), line, fill=255, font=font)
             y += line_height
@@ -267,8 +267,8 @@ async def main():
                 artist_display.clear()
                 title_display.clear()
             else:
-                artist_display.draw_text(artist)
-                title_display.draw_text(title)
+                artist_display.draw_text(artist, 2)
+                title_display.draw_text(title, 0)
             await asyncio.sleep(POLL_INTERVAL_S)
     except (KeyboardInterrupt, asyncio.CancelledError):
         # Ctrl+C cancels the running task (raising CancelledError here), not KeyboardInterrupt directly
