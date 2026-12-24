@@ -1,5 +1,6 @@
-import smbus
 import asyncio
+
+import i2c_bus
 
 STEREO_PIN = 0
 SOUND_LEVEL_PINS = [1, 2, 5, 4, 3]  # Bar-graph order, lowest level first
@@ -17,7 +18,7 @@ class Display:
     def __init__(self):
         if not Display._initialized:
             self.pin_state = 0xFF  # Initial state: all pins high (LEDs off)
-            self.bus = smbus.SMBus(1)
+            self.bus = i2c_bus.get_bus()
             self.i2c_address = 0x20
             self.cylon_task = None
             self.stereo_task = None
@@ -32,23 +33,26 @@ class Display:
     
     def write_i2c_pins(self):
         """Write current pin state to PCF8574"""
-        self.bus.write_byte(self.i2c_address, self.pin_state)
+        with i2c_bus.LOCK:
+            self.bus.write_byte(self.i2c_address, self.pin_state)
     
     def _update_pins(self, states):
         """Change only the given {pin: state} entries, preserving every other pin's current value"""
-        # Re-read the chip so pins driven by another process (e.g. vu_meter.py vs mp3_player.py) aren't clobbered
-        try:
-            self.pin_state = self.bus.read_byte(self.i2c_address)
-        except OSError as e:
-            print(f"Error reading PCF8574 state, using cached value: {e}")
-        for pin, state in states.items():
-            self.set_i2c_pin(pin, state)
-        self.write_i2c_pins()
+        with i2c_bus.LOCK:
+            # Re-read the chip so pins driven by another process (e.g. vu_meter.py vs mp3_player.py) aren't clobbered
+            try:
+                self.pin_state = self.bus.read_byte(self.i2c_address)
+            except OSError as e:
+                print(f"Error reading PCF8574 state, using cached value: {e}")
+            for pin, state in states.items():
+                self.set_i2c_pin(pin, state)
+            self.write_i2c_pins()
     
     def reset_all_leds(self):
         """Reset all LEDs to off state"""
-        self.pin_state = 0xFF
-        self.write_i2c_pins()
+        with i2c_bus.LOCK:
+            self.pin_state = 0xFF
+            self.write_i2c_pins()
     
     def reset_cylon_leds(self):
         """Reset only cylon LEDs (pins 1-5) while preserving pin 0 state"""

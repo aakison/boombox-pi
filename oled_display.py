@@ -1,13 +1,16 @@
 import asyncio
 import subprocess
+import threading
 
-import smbus
 from PIL import Image, ImageDraw, ImageFont
 
-MPD_HOST = "boombox"  # Hostname of the Pi running MPD; this Pi only drives the display
+import i2c_bus
+from boombox_function import IBoomboxFunction
+from i2c_bus import I2C_BUS
+
+MPD_HOST = "boombox"  # Hostname of the Pi running MPD when run standalone; None means the local MPD
 POLL_INTERVAL_S = 1  # How often to poll MPC for the current artist/track
 
-I2C_BUS = 1
 I2C_ADDRESS = 0x3C  # Default for these 0.91" SSD1306 clones; some boards reply on 0x3D instead
 
 MUX_ADDRESS = 0x70  # Default TCA9548A address
@@ -55,15 +58,16 @@ def _build_init_sequence(rotate_180):
 class I2CMultiplexer:
     """Thin wrapper around a TCA9548A that selects one downstream channel at a time on a shared bus"""
 
-    def __init__(self, bus=I2C_BUS, address=MUX_ADDRESS):
-        self.bus = smbus.SMBus(bus)
+    def __init__(self, address=MUX_ADDRESS):
+        self.bus = i2c_bus.get_bus()
         self.address = address
         self._active_channel = None
 
     def is_connected(self):
         """Return True if the mux itself acknowledges on the main I2C bus"""
         try:
-            self.bus.write_quick(self.address)
+            with i2c_bus.LOCK:
+                self.bus.write_quick(self.address)
             return True
         except OSError as e:
             print(f"TCA9548A mux not responding at 0x{self.address:02X}: {e}")
@@ -71,28 +75,31 @@ class I2CMultiplexer:
 
     def select_channel(self, channel):
         """Enable only the given channel (0-7), skipping the write if it's already active"""
-        if channel != self._active_channel:
-            self.bus.write_byte(self.address, 1 << channel)
-            self._active_channel = channel
+        with i2c_bus.LOCK:
+            if channel != self._active_channel:
+                self.bus.write_byte(self.address, 1 << channel)
+                self._active_channel = channel
 
     def read_active_channel(self):
         """Read back the mux's channel-select register, for debugging whether a select actually took"""
         try:
-            return self.bus.read_byte(self.address)
+            with i2c_bus.LOCK:
+                return self.bus.read_byte(self.address)
         except OSError as e:
             print(f"Could not read back mux channel-select register at 0x{self.address:02X}: {e}")
             return None
 
     def scan_channel(self, channel):
         """Print every address that acks on the given channel, like running i2cdetect on it"""
-        self.select_channel(channel)
         found = []
-        for addr in range(0x03, 0x78):
-            try:
-                self.bus.write_quick(addr)
-                found.append(addr)
-            except OSError:
-                pass
+        with i2c_bus.LOCK:
+            self.select_channel(channel)
+            for addr in range(0x03, 0x78):
+                try:
+                    self.bus.write_quick(addr)
+                    found.append(addr)
+                except OSError:
+                    pass
         addrs = ", ".join(f"0x{a:02X}" for a in found) if found else "none"
         print(f"Mux channel {channel}: devices found at {addrs}")
 
@@ -113,13 +120,9 @@ class OledDisplay:
         so a write_quick probe is used instead of reading a byte back.
         """
         try:
-            self.mux.select_channel(self.channel)
-        except OSError as e:
-            print(f"Could not select mux channel {self.channel} on 0x{self.mux.address:02X}: {e}")
-            return False
-
-        try:
-            self.mux.bus.write_quick(self.address)
+            with i2c_bus.LOCK:
+                self.mux.select_channel(self.channel)
+                self.mux.bus.write_quick(self.address)
             return True
         except OSError as e:
             print(f"OLED not responding at 0x{self.address:02X} on mux channel {self.channel}: {e}")
@@ -128,15 +131,18 @@ class OledDisplay:
 
     def _write_command(self, *commands):
         """Send one or more command bytes"""
-        self.mux.select_channel(self.channel)
-        self.mux.bus.write_i2c_block_data(self.address, CONTROL_COMMAND, list(commands))
+        with i2c_bus.LOCK:
+            self.mux.select_channel(self.channel)
+            self.mux.bus.write_i2c_block_data(self.address, CONTROL_COMMAND, list(commands))
 
     def _write_data(self, data):
         """Send raw pixel data to GDDRAM, chunked to fit the I2C block size limit"""
-        self.mux.select_channel(self.channel)
         for start in range(0, len(data), MAX_I2C_BLOCK):
             chunk = data[start:start + MAX_I2C_BLOCK]
-            self.mux.bus.write_i2c_block_data(self.address, CONTROL_DATA, chunk)
+            # Lock per chunk so LED updates on the shared bus aren't starved for a whole frame
+            with i2c_bus.LOCK:
+                self.mux.select_channel(self.channel)
+                self.mux.bus.write_i2c_block_data(self.address, CONTROL_DATA, chunk)
 
     def init_display(self):
         """Run the SSD1306 startup sequence and blank the screen"""
@@ -218,13 +224,14 @@ def _image_to_gddram(image):
     return list(buffer)
 
 
-def _get_current_track():
-    """Query MPD on MPD_HOST for the currently playing artist and track title via MPC"""
+def _get_current_track(mpd_host=MPD_HOST):
+    """Query MPD for the currently playing artist and track title via MPC (local MPD if mpd_host is None)"""
+    command = ["mpc"]
+    if mpd_host:
+        command += ["-h", mpd_host]
+    command += ["current", "--format", "%artist%\t%title%"]
     try:
-        result = subprocess.run(
-            ["mpc", "-h", MPD_HOST, "current", "--format", "%artist%\t%title%"],
-            check=True, capture_output=True, text=True,
-        )
+        result = subprocess.run(command, check=True, capture_output=True, text=True)
     except subprocess.CalledProcessError as e:
         print(f"Error querying MPC (exit {e.returncode}): stdout={e.stdout!r} stderr={e.stderr!r}")
         return "", ""
@@ -239,44 +246,129 @@ def _get_current_track():
     return artist, title
 
 
-async def main():
-    """Poll MPD on MPD_HOST once a second, showing artist on one OLED and track title on the other"""
-    mux = I2CMultiplexer()
-    if not mux.is_connected():
-        print(f"No TCA9548A mux detected at 0x{MUX_ADDRESS:02X} on bus {I2C_BUS} - check wiring/address")
-        return
+class OledNowPlaying(IBoomboxFunction):
+    """Polls MPD and shows the artist on one OLED and the track title on the other"""
 
-    artist_display = OledDisplay(mux, MUX_CHANNEL_ARTIST)
-    title_display = OledDisplay(mux, MUX_CHANNEL_TITLE, rotate_180=True)
+    def __init__(self, mpd_host=MPD_HOST):
+        self.mpd_host = mpd_host
+        self._running = False
+        self._task = None
+        self._mux = None
+        self._artist_display = None
+        self._title_display = None
+        # Serialises whole draw/clear operations, so stop() can't blank the panels mid-frame
+        # when a cancelled draw is still finishing on its worker thread
+        self._draw_lock = threading.Lock()
 
-    displays_ok = True
-    for display in (artist_display, title_display):
-        if not display.is_connected():
-            print(f"No OLED detected on mux channel {display.channel} (address 0x{I2C_ADDRESS:02X}) "
-                  "- check wiring/address and try again")
-            displays_ok = False
-    if not displays_ok:
-        return
+    def start(self):
+        """Start polling MPD and updating the displays"""
+        if self._running:
+            return
+        self._running = True
+        self._task = asyncio.create_task(self._run())
 
-    for display in (artist_display, title_display):
-        display.init_display()
-    try:
-        while True:
-            artist, title = await asyncio.to_thread(_get_current_track)
+    def stop(self):
+        """Stop polling and blank and power off the displays"""
+        if not self._running:
+            return
+        self._running = False
+        if self._task and not self._task.done():
+            self._task.cancel()
+        self._task = None
+        self._shutdown_displays()
+
+    def is_running(self):
+        """Return True if the OLED now-playing display is currently running"""
+        return self._running
+
+    def _connect_displays(self):
+        """Detect the mux and both panels and initialise them, returning False (after logging why) if any are missing"""
+        mux = I2CMultiplexer()
+        if not mux.is_connected():
+            print(f"No TCA9548A mux detected at 0x{MUX_ADDRESS:02X} on bus {I2C_BUS} - check wiring/address")
+            return False
+
+        artist_display = OledDisplay(mux, MUX_CHANNEL_ARTIST)
+        title_display = OledDisplay(mux, MUX_CHANNEL_TITLE, rotate_180=True)
+
+        displays_ok = True
+        for display in (artist_display, title_display):
+            if not display.is_connected():
+                print(f"No OLED detected on mux channel {display.channel} (address 0x{I2C_ADDRESS:02X}) "
+                      "- check wiring/address and try again")
+                displays_ok = False
+        if not displays_ok:
+            return False
+
+        for display in (artist_display, title_display):
+            display.init_display()
+        self._mux = mux
+        self._artist_display = artist_display
+        self._title_display = title_display
+        return True
+
+    def _show(self, artist, title):
+        """Draw the given track on the panels, or blank them when nothing is playing"""
+        with self._draw_lock:
+            if self._artist_display is None:
+                return
             if title == "Nothing playing":
-                artist_display.clear()
-                title_display.clear()
+                self._artist_display.clear()
+                self._title_display.clear()
             else:
-                artist_display.draw_text(artist, 3)
-                title_display.draw_text(title, 0)
+                self._artist_display.draw_text(artist, 3)
+                self._title_display.draw_text(title, 0)
+
+    def _shutdown_displays(self):
+        """Blank and power off the panels if they were initialised"""
+        with self._draw_lock:
+            if self._artist_display is None:
+                return
+            displays = (self._artist_display, self._title_display)
+            self._artist_display = None
+            self._title_display = None
+            for display in displays:
+                try:
+                    display.clear()
+                    display.set_power(False)
+                except OSError as e:
+                    print(f"Error shutting down OLED on mux channel {display.channel}: {e}")
+
+    async def _run(self):
+        """Poll MPD and redraw only when the artist/title actually changes"""
+        connected = await asyncio.to_thread(self._connect_displays)
+        if not self._running:
+            # stop() ran while connecting, so it found nothing to shut down
+            self._shutdown_displays()
+            return
+        if not connected:
+            self._running = False
+            return
+
+        last_track = None
+        while self._running:
+            track = await asyncio.to_thread(_get_current_track, self.mpd_host)
+            if track != last_track and self._running:
+                try:
+                    await asyncio.to_thread(self._show, *track)
+                    last_track = track
+                except OSError as e:
+                    print(f"Error updating OLED displays: {e}")
             await asyncio.sleep(POLL_INTERVAL_S)
+
+
+async def main():
+    """Show MPD's now-playing artist and title on the OLEDs until interrupted"""
+    oled = OledNowPlaying()
+    oled.start()
+    try:
+        while oled.is_running():
+            await asyncio.sleep(1)
     except (KeyboardInterrupt, asyncio.CancelledError):
         # Ctrl+C cancels the running task (raising CancelledError here), not KeyboardInterrupt directly
         print("\nProgram terminated by user.")
     finally:
-        for display in (artist_display, title_display):
-            display.clear()
-            display.set_power(False)
+        oled.stop()
 
 if __name__ == "__main__":
     asyncio.run(main())

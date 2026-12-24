@@ -8,6 +8,7 @@ from boombox_function import IBoomboxFunction
 from announcer import Announcer
 from display import Display
 from input import Input
+from oled_display import OledNowPlaying
 from vu_meter import VUMeter
 
 MUSIC_DIR = "/srv/music"
@@ -30,7 +31,8 @@ class Mp3Player(IBoomboxFunction):
         self.display = Display()
         self.input = Input()
         self.vu_meter = VUMeter()
-        self._running = False
+        self.oled = OledNowPlaying(mpd_host=None)  # MPD runs on this Pi
+
         self._tracks = []
         self._history = deque(maxlen=HISTORY_SIZE)
         self._playback_task = None
@@ -46,6 +48,7 @@ class Mp3Player(IBoomboxFunction):
             return
         self._running = True
         self.vu_meter.start()
+        self.oled.start()
         self._playback_task = asyncio.create_task(self._run())
         self._fine_tune_task = asyncio.create_task(self._watch_fine_tune())
 
@@ -70,6 +73,7 @@ class Mp3Player(IBoomboxFunction):
             print("Error: MPC command not found. Please ensure MPD/MPC is installed.")
         finally:
             self.vu_meter.stop()
+            self.oled.stop()
             self.display.stop_stereo_animation()
             self.display.set_stereo(False)
             print("MP3 Player stopped")
