@@ -1,6 +1,7 @@
 import asyncio
 import subprocess
 import threading
+import traceback
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -336,15 +337,22 @@ class OledNowPlaying(IBoomboxFunction):
 
     async def _run(self):
         """Poll MPD and redraw only when the artist/title actually changes"""
-        connected = await asyncio.to_thread(self._connect_displays)
+        try:
+            connected = await asyncio.to_thread(self._connect_displays)
+        except Exception:
+            # Unhandled errors in a task are otherwise only reported at garbage collection, i.e. effectively never
+            traceback.print_exc()
+            connected = False
         if not self._running:
             # stop() ran while connecting, so it found nothing to shut down
             self._shutdown_displays()
             return
         if not connected:
+            print("OLED now-playing disabled: displays not available")
             self._running = False
             return
 
+        print("OLED now-playing started")
         last_track = None
         while self._running:
             track = await asyncio.to_thread(_get_current_track, self.mpd_host)
@@ -352,8 +360,10 @@ class OledNowPlaying(IBoomboxFunction):
                 try:
                     await asyncio.to_thread(self._show, *track)
                     last_track = track
-                except OSError as e:
-                    print(f"Error updating OLED displays: {e}")
+                    print(f"OLED now playing: {track!r}")
+                except Exception:
+                    print("Error updating OLED displays:")
+                    traceback.print_exc()
             await asyncio.sleep(POLL_INTERVAL_S)
 
 
