@@ -1,6 +1,7 @@
 import asyncio
 import subprocess
 import threading
+import time
 import traceback
 
 from PIL import Image, ImageDraw, ImageFont
@@ -17,6 +18,9 @@ I2C_ADDRESS = 0x3C  # Default for these 0.91" SSD1306 clones; some boards reply 
 MUX_ADDRESS = 0x70  # Default TCA9548A address
 MUX_CHANNEL_ARTIST = 0  # Display wired to the mux's SD0/SC0 pair
 MUX_CHANNEL_TITLE = 1  # Display wired to the mux's SD1/SC1 pair
+
+CONNECT_ATTEMPTS = 5  # Cold power-up can leave the mux/panels unresponsive for a moment
+CONNECT_RETRY_S = 1
 
 WIDTH = 128
 HEIGHT = 32
@@ -62,7 +66,6 @@ class I2CMultiplexer:
     def __init__(self, address=MUX_ADDRESS):
         self.bus = i2c_bus.get_bus()
         self.address = address
-        self._active_channel = None
 
     def is_connected(self):
         """Return True if the mux itself acknowledges on the main I2C bus"""
@@ -75,11 +78,13 @@ class I2CMultiplexer:
             return False
 
     def select_channel(self, channel):
-        """Enable only the given channel (0-7), skipping the write if it's already active"""
+        """Enable only the given channel (0-7)
+
+        Always written rather than cached: the mux powers up with every channel off and
+        can be reset or re-pointed by another process, so a remembered channel can be stale.
+        """
         with i2c_bus.LOCK:
-            if channel != self._active_channel:
-                self.bus.write_byte(self.address, 1 << channel)
-                self._active_channel = channel
+            self.bus.write_byte(self.address, 1 << channel)
 
     def read_active_channel(self):
         """Read back the mux's channel-select register, for debugging whether a select actually took"""
@@ -283,6 +288,18 @@ class OledNowPlaying(IBoomboxFunction):
         return self._running
 
     def _connect_displays(self):
+        """Try CONNECT_ATTEMPTS times, since the mux/panels may not respond yet right after a cold power-up"""
+        for attempt in range(1, CONNECT_ATTEMPTS + 1):
+            if self._connect_displays_once():
+                return True
+            if not self._running:
+                return False
+            if attempt < CONNECT_ATTEMPTS:
+                print(f"OLED connect attempt {attempt}/{CONNECT_ATTEMPTS} failed, retrying in {CONNECT_RETRY_S}s")
+                time.sleep(CONNECT_RETRY_S)
+        return False
+
+    def _connect_displays_once(self):
         """Detect the mux and both panels and initialise them, returning False (after logging why) if any are missing"""
         mux = I2CMultiplexer()
         if not mux.is_connected():
@@ -301,8 +318,12 @@ class OledNowPlaying(IBoomboxFunction):
         if not displays_ok:
             return False
 
-        for display in (artist_display, title_display):
-            display.init_display()
+        try:
+            for display in (artist_display, title_display):
+                display.init_display()
+        except OSError as e:
+            print(f"Error initialising OLED displays: {e}")
+            return False
         self._mux = mux
         self._artist_display = artist_display
         self._title_display = title_display
