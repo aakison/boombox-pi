@@ -29,8 +29,9 @@ PAGES = HEIGHT // 8  # SSD1306 GDDRAM is addressed in 8-pixel-tall pages
 # Change these to try different installed fonts/sizes without touching any drawing code
 FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 # FONT_PATH = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
-FONT_SIZE = 16
-FONT_SIZE_LARGE = 24  # Used when the text fits on one line at this size, else falls back to FONT_SIZE
+FONT_SIZE = 16  # Minimum size; text too wide for one line at this size is wrapped
+FONT_SIZE_LARGE = 24  # Largest size tried
+FONT_SIZE_STEP = 2
 
 CONTROL_COMMAND = 0x00
 CONTROL_DATA = 0x40
@@ -171,17 +172,11 @@ class OledDisplay:
         """Turn off every pixel"""
         self.fill(False)
 
-    def draw_text(self, text, offset, font_path=FONT_PATH):
-        """Render text to the full frame, preferring FONT_SIZE_LARGE if it fits on one line unwrapped"""
+    def draw_text(self, text, offset, font):
+        """Render text to the full frame in the given font, wrapping if it is wider than the panel"""
         image = Image.new("L", (WIDTH, HEIGHT), 0)
         draw = ImageDraw.Draw(image)
-
-        font = ImageFont.truetype(font_path, FONT_SIZE_LARGE)
-        if draw.textlength(text, font=font) <= WIDTH:
-            lines = [text]
-        else:
-            font = ImageFont.truetype(font_path, FONT_SIZE)
-            lines = _wrap_text(draw, text, font, WIDTH)
+        lines = _wrap_text(draw, text, font, WIDTH)
 
         _, top, _, bottom = font.getbbox("Ay")
         line_height = bottom - top - 1  # Tighten slightly so 2 lines fit the 32px panel without clipping descenders
@@ -197,6 +192,15 @@ class OledDisplay:
     def set_power(self, on):
         """Turn the display panel on or off without touching GDDRAM contents"""
         self._write_command(0xAF if on else 0xAE)
+
+
+def _fit_font(texts, font_path=FONT_PATH):
+    """Return the largest font at which every text fits on one line, else the FONT_SIZE font"""
+    for size in range(FONT_SIZE_LARGE, FONT_SIZE, -FONT_SIZE_STEP):
+        font = ImageFont.truetype(font_path, size)
+        if all(font.getlength(text) <= WIDTH for text in texts):
+            return font
+    return ImageFont.truetype(font_path, FONT_SIZE)
 
 
 def _wrap_text(draw, text, font, max_width):
@@ -338,8 +342,9 @@ class OledNowPlaying(IBoomboxFunction):
                 self._artist_display.clear()
                 self._title_display.clear()
             else:
-                self._artist_display.draw_text(artist, 3)
-                self._title_display.draw_text(title, 0)
+                font = _fit_font((artist, title))  # Shared so both panels match
+                self._artist_display.draw_text(artist, 3, font)
+                self._title_display.draw_text(title, 0, font)
 
     def _shutdown_displays(self):
         """Blank and power off the panels if they were initialised"""
