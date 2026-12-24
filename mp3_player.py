@@ -32,6 +32,7 @@ class Mp3Player(IBoomboxFunction):
         self.input = Input()
         self.vu_meter = VUMeter()
         self.oled = OledNowPlaying(mpd_host=None)  # MPD runs on this Pi
+        self._running = False
 
         self._tracks = []
         self._history = deque(maxlen=HISTORY_SIZE)
